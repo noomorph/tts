@@ -1,0 +1,31 @@
+{
+  "name": "tts",
+  "version": "1.0.0",
+  "main": "index.js",
+  "bin": {
+    "tts": "index.js"
+  },
+  "scripts": {
+    "test": "echo 'Hello, this is a test of the text-to-speech conversion.' | node index.js --speak"
+  },
+  "keywords": [
+    "tts",
+    "text-to-speech",
+    "openai",
+    "cli",
+    "speech",
+    "audio"
+  ],
+  "author": "Yaroslav Serhieiev <noomorph@gmail.com>",
+  "license": "MIT",
+  "description": "CLI tool to convert text to speech using OpenAI's TTS API.",
+  "dependencies": {
+    "dotenv": "^16.5.0",
+    "openai": "^4.103.0",
+    "yargs": "^18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/noomorph/tts"
+  }
+}
