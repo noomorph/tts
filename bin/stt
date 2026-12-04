@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -eq 0 || $1 == -h || $1 == --help ]]; then
+  cat <<'EOF'
+stt - Speech to text via OpenAI whisper-1, any length, with timestamps
+
+Usage:
+  stt input_file [> transcript.txt]
+
+Arguments:
+  input_file  Any audio or video file ffmpeg can read
+
+Environment:
+  STT_LANG    Optional. ISO-639-1 language code (default: autodetect)
+  STT_PROMPT  Optional. Names and terms to help the recognition
+
+API key: $OPENAI_API_KEY, else macOS Keychain item "openai-api-key". Store it once:
+  security add-generic-password -s openai-api-key -a "$USER" -w
+
+Needs: ffmpeg, curl, jq. The audio is uploaded to OpenAI.
+EOF
+  exit 0
+fi
+
+[[ -f $1 ]] || { echo "stt: no such file: $1" >&2; exit 1; }
+key=${OPENAI_API_KEY:-$(security find-generic-password -s openai-api-key -w 2>/dev/null || true)}
+[[ -n $key ]] || { echo "stt: no API key, see stt --help" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 10-minute mono chunks keep every upload far below the 25 MB API limit
+chunk=600
+ffmpeg -v error -nostdin -i "$1" -vn -ac 1 -ar 16000 -b:a 48k -f segment -segment_time $chunk "$tmp/%03d.mp3"
+
+i=0
+for f in "$tmp"/*.mp3; do
+  echo "stt: chunk $((i + 1))" >&2
+  args=(-F "file=@$f" -F model=whisper-1 -F response_format=verbose_json)
+  [[ -n ${STT_LANG:-} ]] && args+=(--form-string "language=$STT_LANG")
+  [[ -n ${STT_PROMPT:-} ]] && args+=(--form-string "prompt=$STT_PROMPT")
+  # the key goes through a file descriptor, not argv
+  curl -sS --fail-with-body --retry 2 -H @<(printf 'Authorization: Bearer %s' "$key") \
+    "${args[@]}" https://api.openai.com/v1/audio/transcriptions >"$tmp/out.json" ||
+    { cat "$tmp/out.json" >&2; exit 1; }
+  # drop likely silence and repetition loops by whisper's own scores; some invented phrases still pass
+  jq -r --argjson off $((i * chunk)) '.segments[]
+    | select(((.no_speech_prob > 0.6 and .avg_logprob < -1) or .compression_ratio > 2.4) | not)
+    | ((.start + $off) | floor) as $s
+    | "[\($s / 60 | floor):\($s % 60 | tostring | if length < 2 then "0" + . else . end)]\(.text)"' "$tmp/out.json"
+  i=$((i + 1))
+done

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+tts - Text to speech via OpenAI, reads text from stdin
+
+Usage:
+  tts [options] < text.txt
+
+Options:
+  -o, --output FILE        Output file (default: speech.mp3)
+  -v, --voice NAME         alloy, ash (default), ballad, coral, echo, fable, nova, onyx, sage, shimmer
+  -m, --model NAME         Default: gpt-4o-mini-tts
+  -i, --instructions TEXT  Tone and style of the voice
+  -s, --speak              Play the result (macOS)
+  -h, --help               This help
+
+API key: $OPENAI_API_KEY, else macOS Keychain item "openai-api-key". Store it once:
+  security add-generic-password -s openai-api-key -a "$USER" -w
+
+Needs: curl, jq, ffmpeg. Chunks are cached in ./.tts_cache.
+USAGE
+}
+
+output=speech.mp3 voice=ash model=gpt-4o-mini-tts speak=
+instructions='You are a male narrator with a velvety, rich voice reading a book. Maintain a smooth, deep tone with natural pauses and emphasis on important parts. Speak clearly and professionally, as if reading to an audience.'
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -o|--output) output=${2:?$1 needs a value}; shift 2 ;;
+    -v|--voice) voice=${2:?$1 needs a value}; shift 2 ;;
+    -m|--model) model=${2:?$1 needs a value}; shift 2 ;;
+    -i|--instructions) instructions=${2:?$1 needs a value}; shift 2 ;;
+    -s|--speak) speak=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "tts: unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
+[[ ! -t 0 ]] || { usage >&2; exit 1; }
+
+key=${OPENAI_API_KEY:-$(security find-generic-password -s openai-api-key -w 2>/dev/null || true)}
+[[ -n $key ]] || { echo "tts: no API key, see tts --help" >&2; exit 1; }
+
+# paragraphs are packed into chunks of at most 500 characters (jq counts characters, not bytes)
+chunks=$(jq -Rs '
+  sub("^\\s+"; "") | sub("\\s+$"; "")
+  | reduce split("\n\n")[] as $p ({out: [], cur: ""};
+      (if .cur == "" then $p else .cur + "\n\n" + $p end) as $joined
+      | if ($joined | length) <= 500 then .cur = $joined
+        else (if .cur != "" then .out += [.cur] else . end)
+          | if ($p | length) > 500
+            then .out += [range(0; $p | length; 500) as $i | $p[$i:$i + 500]] | .cur = ""
+            else .cur = $p end
+        end)
+  | .out + [.cur] | map(select(. != ""))')
+n=$(jq length <<<"$chunks")
+[[ $n -gt 0 ]] || { echo "tts: no input text" >&2; exit 1; }
+
+cache=.tts_cache
+mkdir -p "$cache"
+list=$(mktemp "$cache/concat.XXXXXX")
+trap 'rm -f "$list" "$cache"/*.part' EXIT
+
+for ((i = 0; i < n; i++)); do
+  body=$(jq --argjson i $i --arg model "$model" --arg voice "$voice" --arg instructions "$instructions" \
+    '{model: $model, voice: $voice, instructions: $instructions, input: .[$i]}' <<<"$chunks")
+  mp3=$(shasum -a 256 <<<"$body" | cut -c1-64).mp3
+  if [[ ! -f $cache/$mp3 ]]; then
+    echo "tts: chunk $((i + 1))/$n" >&2
+    curl -sS --fail-with-body --retry 2 -H @<(printf 'Authorization: Bearer %s' "$key") \
+      -H 'Content-Type: application/json' --data-binary @- -o "$cache/$mp3.part" \
+      https://api.openai.com/v1/audio/speech <<<"$body" ||
+      { cat "$cache/$mp3.part" >&2; exit 1; }
+    mv "$cache/$mp3.part" "$cache/$mp3"
+  fi
+  echo "file '$mp3'" >>"$list"
+done
+
+if [[ $n -eq 1 ]]; then
+  cp "$cache/$mp3" "$output"
+else
+  ffmpeg -v error -nostdin -y -f concat -i "$list" -c copy "$output"
+fi
+echo "Audio saved to $output" >&2
+[[ -z $speak ]] || afplay "$output"
